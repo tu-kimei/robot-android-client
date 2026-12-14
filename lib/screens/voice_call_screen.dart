@@ -1,3 +1,15 @@
+import '../utils/audio_util.dart';
+import '../services/standby/call_standby_controller.dart';
+import '../widgets/voice_state_chip.dart';
+import '../widgets/face_view.dart';
+import '../services/face_controller.dart';
+import '../utils/pcm_stream_player.dart';
+import '../widgets/visbot_face_view.dart';
+import '../services/robot_gestures.dart';
+import '../services/robot_conversation_motion.dart';
+import '../services/robot_motion_controller.dart';
+import '../services/robot_preferences.dart';
+import '../services/robot_service.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
@@ -7,7 +19,6 @@ import 'package:ai_assistant/models/xiaozhi_config.dart';
 import 'package:ai_assistant/providers/conversation_provider.dart';
 import 'package:ai_assistant/services/xiaozhi_service.dart';
 import 'dart:async';
-import 'dart:io';
 
 class VoiceCallScreen extends StatefulWidget {
   final Conversation conversation;
@@ -28,7 +39,7 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
   late XiaozhiService _xiaozhiService;
   bool _isConnected = false;
   bool _isSpeaking = false;
-  String _statusText = '正在连接...';
+  String _statusText = 'Đang kết nối...';
   Timer? _callTimer;
   Duration _callDuration = Duration.zero;
   bool _serverReady = false;
@@ -36,10 +47,59 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
   late AnimationController _animationController;
   final List<double> _audioLevels = List.filled(30, 0.05);
   Timer? _audioVisualizerTimer;
+  late FaceController _faceController;
+  late RobotConversationMotion _conversationMotion;
+  late RobotGestures _robotGestures;
+  late CallStandbyController _standby;
+  String? _standbyError;
+  String _faceStyle = 'simple';
+  bool _faceEnabled = true;
+  bool _showControls = true;
+  Timer? _faceOverlayTimer;
 
   @override
   void initState() {
     super.initState();
+    unawaited(RobotService.keepScreenOn(true));
+
+    // 获取XiaozhiService实例
+    _xiaozhiService = XiaozhiService(
+      websocketUrl: widget.xiaozhiConfig.websocketUrl,
+      macAddress: widget.xiaozhiConfig.macAddress,
+      token: widget.xiaozhiConfig.token,
+      otaUrl: widget.xiaozhiConfig.otaUrl,
+      clientId: widget.xiaozhiConfig.clientId,
+      sessionId: widget.conversation.id,
+    );
+
+    _faceController = FaceController(
+      voiceStateListenable: _xiaozhiService.voiceState,
+      emotionListenable: _xiaozhiService.emotion,
+      playbackActiveListenable: PcmStreamPlayer.playbackActive,
+    );
+    _robotGestures = RobotGestures(
+      face: _faceController,
+      replyText: _xiaozhiService.replyText,
+      motion: RobotMotionController.instance,
+      preferences: RobotPreferences.instance,
+    );
+    _conversationMotion = RobotConversationMotion(
+      face: _faceController,
+      motion: RobotMotionController.instance,
+      preferences: RobotPreferences.instance,
+    );
+    _standby = CallStandbyController(
+      preferences: RobotPreferences.instance,
+      voice: _xiaozhiService.voiceState,
+      playback: PcmStreamPlayer.playbackActive,
+      frames: AudioUtil.frameStream,
+      setStandby: _xiaozhiService.setScreenStandby,
+    );
+    _xiaozhiService.onSleepRequested = _standby.requestSleep;
+    _standby.addListener(_standbyChanged);
+    unawaited(RobotPreferences.instance.load());
+    RobotPreferences.instance.addListener(_syncFacePreference);
+    _loadFacePreference();
 
     // 设置状态栏为透明并使图标为白色
     SystemChrome.setSystemUIOverlayStyle(
@@ -72,23 +132,16 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
       duration: const Duration(milliseconds: 1000),
     )..repeat(reverse: true);
 
-    // 获取XiaozhiService实例
-    _xiaozhiService = XiaozhiService(
-      websocketUrl: widget.xiaozhiConfig.websocketUrl,
-      macAddress: widget.xiaozhiConfig.macAddress,
-      token: widget.xiaozhiConfig.token,
-      sessionId: widget.conversation.id,
-    );
-
     // 设置消息监听器
     _xiaozhiService.setMessageListener(_handleServerMessage);
 
-    // 连接并切换到语音通话模式
+    // 连接并切换 đến语音 thông话模式
     _connectToVoiceService();
     _startAudioVisualizer();
   }
 
   void _handleServerMessage(dynamic message) {
+    if (!mounted) return;
     // 处理服务器发来的消息
     if (message is Map<String, dynamic> && message['type'] == 'hello') {
       print('收到服务器hello消息: $message');
@@ -112,11 +165,21 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
 
   @override
   void dispose() {
+    unawaited(RobotService.keepScreenOn(false));
+    RobotPreferences.instance.removeListener(_syncFacePreference);
+    _xiaozhiService.onSleepRequested = null;
+    _standby.removeListener(_standbyChanged);
+    _standby.dispose();
+    _conversationMotion.dispose();
+    _robotGestures.dispose();
+    unawaited(RobotMotionController.instance.stop());
     // 切换回普通聊天模式
     _xiaozhiService.switchToChatMode();
     _callTimer?.cancel();
     _audioVisualizerTimer?.cancel();
     _animationController.dispose();
+    _faceController.dispose();
+    _faceOverlayTimer?.cancel();
 
     // 确保停止所有音频播放
     _xiaozhiService.stopPlayback();
@@ -124,9 +187,47 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
     super.dispose();
   }
 
+  void _standbyChanged() {
+    if (!mounted) return;
+    setState(() {});
+    if (_standby.error != null && _standby.error != _standbyError) {
+      _standbyError = _standby.error;
+      _showCustomSnackbar(
+        message: _standby.error!,
+        icon: Icons.bedtime_outlined,
+        iconColor: Colors.blueGrey,
+      );
+    }
+  }
+
+  void _syncFacePreference() {
+    if (!mounted) return;
+    setState(() {
+      _faceEnabled = RobotPreferences.instance.faceEnabled;
+      _faceStyle = RobotPreferences.instance.faceStyle;
+    });
+  }
+
+  Future<void> _loadFacePreference() async {
+    await RobotPreferences.instance.load();
+    _syncFacePreference();
+    if (mounted) _showControlsTemporarily();
+  }
+
+  void _showControlsTemporarily() {
+    if (!_showControls) {
+      setState(() => _showControls = true);
+    }
+    _faceOverlayTimer?.cancel();
+    if (!_faceEnabled) return;
+    _faceOverlayTimer = Timer(const Duration(seconds: 5), () {
+      if (mounted) setState(() => _showControls = false);
+    });
+  }
+
   void _connectToVoiceService() async {
     setState(() {
-      _statusText = '正在准备...';
+      _statusText = 'Đang chuẩn bị...';
     });
 
     try {
@@ -134,14 +235,14 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
       await _xiaozhiService.switchToVoiceCallMode();
 
       setState(() {
-        _statusText = '已连接';
+        _statusText = 'Đã kết nối';
         _isConnected = true;
       });
 
       // 显示连接成功的提示
       if (mounted) {
         _showCustomSnackbar(
-          message: '已进入语音通话模式',
+          message: 'Đã vào chế độ gọi thoại',
           icon: Icons.check_circle,
           iconColor: Colors.greenAccent,
         );
@@ -153,21 +254,21 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
       Provider.of<ConversationProvider>(context, listen: false).addMessage(
         conversationId: widget.conversation.id,
         role: MessageRole.assistant,
-        content: '语音通话已开始',
+        content: 'Cuộc gọi thoại đã bắt đầu',
       );
 
       // 直接开始录音
       _startSpeaking();
     } catch (e) {
       setState(() {
-        _statusText = '准备失败';
+        _statusText = 'Chuẩn bị thất bại';
         _isConnected = false;
       });
       print('准备失败: $e');
 
       if (mounted) {
         _showCustomSnackbar(
-          message: '进入语音通话模式失败: $e',
+          message: 'Vào chế độ gọi thoại thất bại: $e',
           icon: Icons.error_outline,
           iconColor: Colors.redAccent,
         );
@@ -220,7 +321,7 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
             .then((_) {
               if (mounted) {
                 _showCustomSnackbar(
-                  message: '正在录音...',
+                  message: 'Đang ghi âm...',
                   icon: Icons.mic,
                   iconColor: Colors.greenAccent,
                 );
@@ -235,7 +336,7 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
                 });
 
                 _showCustomSnackbar(
-                  message: '开始录音失败: $e',
+                  message: 'Ghi âm thất bại: $e',
                   icon: Icons.error,
                   iconColor: Colors.redAccent,
                 );
@@ -250,7 +351,7 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
 
         if (mounted) {
           _showCustomSnackbar(
-            message: '开始录音失败: $e',
+            message: 'Ghi âm thất bại: $e',
             icon: Icons.error,
             iconColor: Colors.redAccent,
           );
@@ -266,7 +367,7 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
 
     if (mounted) {
       _showCustomSnackbar(
-        message: '已发送打断信号',
+        message: 'Đã gửi tín hiệu ngắt',
         icon: Icons.pan_tool,
         iconColor: Colors.orangeAccent,
       );
@@ -295,7 +396,7 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
     );
 
     return Scaffold(
-      backgroundColor: Theme.of(context).colorScheme.primary,
+      backgroundColor: Colors.black,
       extendBody: true,
       extendBodyBehindAppBar: true,
       appBar: AppBar(
@@ -322,170 +423,280 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
           ),
         ),
       ),
-      body: Stack(
-        fit: StackFit.expand,
-        children: [
-          // 渐变背景
-          Container(
-            decoration: BoxDecoration(
-              gradient: LinearGradient(
-                begin: Alignment.topCenter,
-                end: Alignment.bottomCenter,
-                colors: [
-                  Theme.of(context).colorScheme.primary,
-                  Theme.of(context).colorScheme.primary.withOpacity(0.8),
-                  Theme.of(context).colorScheme.primary.withOpacity(0.6),
-                ],
+      body: Listener(
+        onPointerDown: (_) => _standby.activity(),
+        child: GestureDetector(
+          behavior: HitTestBehavior.translucent,
+          onTap: _showControlsTemporarily,
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              // 渐变背景
+              Container(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: [
+                      Theme.of(context).colorScheme.primary,
+                      Theme.of(context).colorScheme.primary.withOpacity(0.8),
+                      Theme.of(context).colorScheme.primary.withOpacity(0.6),
+                    ],
+                  ),
+                ),
               ),
-            ),
-          ),
 
-          // 水波纹背景
-          Positioned.fill(
-            child: Opacity(
-              opacity: 0.1,
-              child: Image.asset(
-                'assets/images/wave_pattern.png',
-                fit: BoxFit.cover,
+              // Khuôn mặt cảm xúc toàn màn hình (Việc 2)
+              Positioned.fill(
+                child:
+                    _faceEnabled && _faceStyle == 'visbot'
+                        ? VisbotFaceView(
+                          controller: _faceController,
+                          onTap: _showControlsTemporarily,
+                        )
+                        : FaceView(
+                          controller: _faceController,
+                          enabled: _faceEnabled,
+                          onTap: _showControlsTemporarily,
+                        ),
               ),
-            ),
+
+              // Lớp điều khiển (avatar, trạng thái, nút) — ẩn sau 5 giây, chạm màn hình hiện lại
+              if (_showControls)
+                Positioned.fill(
+                  child:
+                      MediaQuery.sizeOf(context).height < 480
+                          ? SafeArea(
+                            child: Padding(
+                              padding: const EdgeInsets.fromLTRB(48, 4, 8, 8),
+                              child: Column(
+                                children: [
+                                  Text(
+                                    widget.conversation.title,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 18,
+                                    ),
+                                  ),
+                                  if (_isConnected)
+                                    VoiceStateChip(
+                                      state: _xiaozhiService.voiceState,
+                                      onDark: true,
+                                    )
+                                  else
+                                    Text(
+                                      _statusText,
+                                      style: const TextStyle(
+                                        color: Colors.white,
+                                      ),
+                                    ),
+                                  const Spacer(),
+                                  Text(
+                                    _formatDuration(_callDuration),
+                                    style: const TextStyle(color: Colors.white),
+                                  ),
+                                  const SizedBox(height: 4),
+                                  Row(
+                                    mainAxisAlignment: MainAxisAlignment.center,
+                                    children: [
+                                      _buildEndCallButton(),
+                                      const SizedBox(width: 32),
+                                      _buildControlButton(
+                                        icon: Icons.bedtime_outlined,
+                                        color: Colors.white,
+                                        backgroundColor: Colors.blueGrey,
+                                        onPressed:
+                                            () => unawaited(
+                                              _standby.sleep(manual: true),
+                                            ),
+                                      ),
+                                      const SizedBox(width: 12),
+                                      _buildControlButton(
+                                        icon: Icons.pan_tool,
+                                        color: Colors.white,
+                                        backgroundColor: Colors.orange,
+                                        onPressed: _sendAbortMessage,
+                                      ),
+                                    ],
+                                  ),
+                                ],
+                              ),
+                            ),
+                          )
+                          : Center(
+                            child: Column(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                // 圆形头像
+                                Hero(
+                                  tag: 'avatar_${widget.conversation.id}',
+                                  child: Container(
+                                    width: 120,
+                                    height: 120,
+                                    decoration: BoxDecoration(
+                                      shape: BoxShape.circle,
+                                      boxShadow: [
+                                        BoxShadow(
+                                          color: Colors.black.withOpacity(0.3),
+                                          blurRadius: 15,
+                                          spreadRadius: 2,
+                                        ),
+                                      ],
+                                      gradient: LinearGradient(
+                                        begin: Alignment.topLeft,
+                                        end: Alignment.bottomRight,
+                                        colors: [
+                                          Theme.of(context).colorScheme.primary
+                                              .withOpacity(0.9),
+                                          Theme.of(
+                                            context,
+                                          ).colorScheme.primaryContainer,
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(height: 24),
+
+                                // 名称显示
+                                Text(
+                                  widget.conversation.title,
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 28,
+                                    fontWeight: FontWeight.bold,
+                                  ),
+                                ),
+                                const SizedBox(height: 8),
+
+                                // 状态显示 - 使用拟物化样式
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 16,
+                                    vertical: 8,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color:
+                                        _isConnected
+                                            ? Colors.green.withOpacity(0.2)
+                                            : Colors.red.withOpacity(0.2),
+                                    borderRadius: BorderRadius.circular(20),
+                                    border: Border.all(
+                                      color:
+                                          _isConnected
+                                              ? Colors.green.withOpacity(0.6)
+                                              : Colors.red.withOpacity(0.6),
+                                      width: 1,
+                                    ),
+                                    boxShadow: [
+                                      BoxShadow(
+                                        color:
+                                            _isConnected
+                                                ? Colors.green.withOpacity(0.2)
+                                                : Colors.red.withOpacity(0.2),
+                                        blurRadius: 8,
+                                        spreadRadius: 0,
+                                      ),
+                                    ],
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Icon(
+                                        _isConnected
+                                            ? Icons.check_circle
+                                            : Icons.error_outline,
+                                        color:
+                                            _isConnected
+                                                ? Colors.green
+                                                : Colors.red,
+                                        size: 16,
+                                      ),
+                                      const SizedBox(width: 8),
+                                      // 已连接时显示机器人是否正在听
+                                      _isConnected
+                                          ? Flexible(
+                                            child: VoiceStateChip(
+                                              state: _xiaozhiService.voiceState,
+                                              onDark: true,
+                                            ),
+                                          )
+                                          : Text(
+                                            _statusText,
+                                            style: const TextStyle(
+                                              color: Colors.red,
+                                              fontSize: 16,
+                                              fontWeight: FontWeight.w500,
+                                            ),
+                                          ),
+                                    ],
+                                  ),
+                                ),
+                                const SizedBox(height: 12),
+
+                                // 通话时长
+                                Text(
+                                  'Thời gian gọi: ${_formatDuration(_callDuration)}',
+                                  style: TextStyle(
+                                    color: Colors.white.withOpacity(0.8),
+                                    fontSize: 16,
+                                  ),
+                                ),
+                                const SizedBox(height: 40),
+
+                                // 音频可视化
+                                _buildAudioVisualizer(),
+                                const SizedBox(height: 60),
+
+                                // 通话控制按钮
+                                Padding(
+                                  padding: EdgeInsets.only(
+                                    bottom:
+                                        MediaQuery.of(context).padding.bottom +
+                                        20,
+                                  ),
+                                  child: Row(
+                                    mainAxisAlignment: MainAxisAlignment.center,
+                                    children: [
+                                      _buildEndCallButton(),
+                                      const SizedBox(width: 40),
+                                      _buildControlButton(
+                                        icon: Icons.bedtime_outlined,
+                                        color: Colors.white,
+                                        backgroundColor: Colors.blueGrey,
+                                        onPressed:
+                                            () => unawaited(
+                                              _standby.sleep(manual: true),
+                                            ),
+                                      ),
+                                      const SizedBox(width: 12),
+                                      _buildControlButton(
+                                        icon: Icons.pan_tool, // 改为手掌图标表示打断
+                                        color: Colors.white,
+                                        backgroundColor: Colors.orange,
+                                        onPressed: _sendAbortMessage,
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                ),
+              if (_standby.sleeping)
+                const Positioned.fill(child: ColoredBox(color: Colors.black)),
+              if (_standby.transitioning && !_standby.sleeping)
+                const Positioned.fill(
+                  child: ColoredBox(
+                    color: Color(0xB3000000),
+                    child: Center(child: CircularProgressIndicator()),
+                  ),
+                ),
+            ],
           ),
-
-          // 主要内容
-          Center(
-            child: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                // 圆形头像
-                Hero(
-                  tag: 'avatar_${widget.conversation.id}',
-                  child: Container(
-                    width: 120,
-                    height: 120,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      boxShadow: [
-                        BoxShadow(
-                          color: Colors.black.withOpacity(0.3),
-                          blurRadius: 15,
-                          spreadRadius: 2,
-                        ),
-                      ],
-                      gradient: LinearGradient(
-                        begin: Alignment.topLeft,
-                        end: Alignment.bottomRight,
-                        colors: [
-                          Theme.of(
-                            context,
-                          ).colorScheme.primary.withOpacity(0.9),
-                          Theme.of(context).colorScheme.primaryContainer,
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 24),
-
-                // 名称显示
-                Text(
-                  widget.conversation.title,
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontSize: 28,
-                    fontWeight: FontWeight.bold,
-                  ),
-                ),
-                const SizedBox(height: 8),
-
-                // 状态显示 - 使用拟物化样式
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 16,
-                    vertical: 8,
-                  ),
-                  decoration: BoxDecoration(
-                    color:
-                        _isConnected
-                            ? Colors.green.withOpacity(0.2)
-                            : Colors.red.withOpacity(0.2),
-                    borderRadius: BorderRadius.circular(20),
-                    border: Border.all(
-                      color:
-                          _isConnected
-                              ? Colors.green.withOpacity(0.6)
-                              : Colors.red.withOpacity(0.6),
-                      width: 1,
-                    ),
-                    boxShadow: [
-                      BoxShadow(
-                        color:
-                            _isConnected
-                                ? Colors.green.withOpacity(0.2)
-                                : Colors.red.withOpacity(0.2),
-                        blurRadius: 8,
-                        spreadRadius: 0,
-                      ),
-                    ],
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(
-                        _isConnected ? Icons.check_circle : Icons.error_outline,
-                        color: _isConnected ? Colors.green : Colors.red,
-                        size: 16,
-                      ),
-                      const SizedBox(width: 8),
-                      Text(
-                        _isSpeaking ? '$_statusText (正在录音)' : _statusText,
-                        style: TextStyle(
-                          color: _isConnected ? Colors.green : Colors.red,
-                          fontSize: 16,
-                          fontWeight: FontWeight.w500,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                const SizedBox(height: 12),
-
-                // 通话时长
-                Text(
-                  '通话时长: ${_formatDuration(_callDuration)}',
-                  style: TextStyle(
-                    color: Colors.white.withOpacity(0.8),
-                    fontSize: 16,
-                  ),
-                ),
-                const SizedBox(height: 40),
-
-                // 音频可视化
-                _buildAudioVisualizer(),
-                const SizedBox(height: 60),
-
-                // 通话控制按钮
-                Padding(
-                  padding: EdgeInsets.only(
-                    bottom: MediaQuery.of(context).padding.bottom + 20,
-                  ),
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      _buildEndCallButton(),
-                      const SizedBox(width: 40),
-                      _buildControlButton(
-                        icon: Icons.pan_tool, // 改为手掌图标表示打断
-                        color: Colors.white,
-                        backgroundColor: Colors.orange,
-                        onPressed: _sendAbortMessage,
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ],
+        ),
       ),
     );
   }
@@ -641,11 +852,7 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
       behavior: SnackBarBehavior.floating,
       backgroundColor: Colors.black87,
       duration: const Duration(seconds: 3),
-      margin: EdgeInsets.only(
-        bottom: MediaQuery.of(context).size.height - 120,
-        left: 16,
-        right: 16,
-      ),
+      margin: const EdgeInsets.all(12),
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
       elevation: 8,
     );
