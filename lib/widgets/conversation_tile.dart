@@ -42,11 +42,11 @@ class ConversationTile extends StatelessWidget {
           onTap: onTap,
           onLongPress: onLongPress,
           child: Padding(
-            padding: const EdgeInsets.all(16.0),
+            padding: const EdgeInsets.all(12.0),
             child: Row(
               children: [
                 _buildAvatar(),
-                const SizedBox(width: 16),
+                const SizedBox(width: 12),
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
@@ -56,16 +56,26 @@ class ConversationTile extends StatelessWidget {
                           Expanded(
                             child: Row(
                               children: [
-                                Text(
-                                  conversation.title,
-                                  style: const TextStyle(
-                                    fontWeight: FontWeight.bold,
-                                    fontSize: 16,
-                                    color: Colors.black,
+                                // 小屏幕上标题过长时省略，避免整行溢出
+                                Flexible(
+                                  flex: 2,
+                                  child: Text(
+                                    conversation.title,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      fontWeight: FontWeight.bold,
+                                      fontSize: 16,
+                                      color: Colors.black,
+                                    ),
                                   ),
                                 ),
                                 const SizedBox(width: 6),
-                                _buildTypeTag(context),
+                                // 标签文字来自配置名称，长度不可控，必须允许收缩
+                                Flexible(
+                                  flex: 1,
+                                  child: _buildTypeTag(context),
+                                ),
                               ],
                             ),
                           ),
@@ -109,7 +119,7 @@ class ConversationTile extends StatelessWidget {
 
   Widget _buildTypeTag(BuildContext context) {
     final bool isDify = conversation.type == ConversationType.dify;
-    String label = isDify ? '文本' : '语音';
+    String label = isDify ? 'Văn bản' : 'Giọng nói';
 
     // 如果有配置ID且不为空，则显示配置名称
     if (conversation.configId.isNotEmpty) {
@@ -147,6 +157,8 @@ class ConversationTile extends StatelessWidget {
       ),
       child: Text(
         label,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
         style: TextStyle(
           fontSize: 12,
           color: isDify ? Colors.blue.shade600 : Colors.purple.shade600,
@@ -180,9 +192,9 @@ class ConversationTile extends StatelessWidget {
     final difference = now.difference(dateTime);
 
     if (difference.inDays > 0 && difference.inDays <= 1) {
-      return '昨天';
+      return 'Hôm qua';
     } else if (difference.inDays > 1 && difference.inDays <= 7) {
-      return '周${_getWeekday(dateTime.weekday)}';
+      return '${_getWeekday(dateTime.weekday)}';
     } else {
       // 当天显示时间
       final hour = dateTime.hour.toString().padLeft(2, '0');
@@ -194,19 +206,19 @@ class ConversationTile extends StatelessWidget {
   String _getWeekday(int weekday) {
     switch (weekday) {
       case 1:
-        return '一';
+        return 'T2';
       case 2:
-        return '二';
+        return 'T3';
       case 3:
-        return '三';
+        return 'T4';
       case 4:
-        return '四';
+        return 'T5';
       case 5:
-        return '五';
+        return 'T6';
       case 6:
-        return '六';
+        return 'T7';
       case 7:
-        return '日';
+        return 'CN';
       default:
         return '';
     }
